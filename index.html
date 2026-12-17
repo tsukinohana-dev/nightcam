@@ -37,11 +37,8 @@
 
   /* ---------- Camera view ---------- */
   #stage { position: fixed; inset: 0; display: flex; flex-direction: column; }
-  #preview {
-    position: absolute; inset: 0; width: 100%; height: 100%;
-    object-fit: cover; background: #000;
-  }
-  #preview.mirror { transform: scaleX(-1); }
+  /* No preview: the stream is attached to a 1px invisible, paused element only. */
+  #preview { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
   #placeholder {
     position: absolute; inset: 0; display: grid; place-items: center; text-align: center;
     padding: 32px; color: var(--muted);
@@ -173,12 +170,12 @@
 <body>
 
 <div id="stage">
-  <video id="preview" playsinline muted autoplay></video>
+  <video id="preview" playsinline muted></video>
 
   <div id="placeholder">
     <div>
-      <h1>NightCam</h1>
-      <p>Registra video lunghi con lo schermo completamente nero per risparmiare batteria.</p>
+      <h1 id="phTitle">NightCam</h1>
+      <p id="phText">Registra video lunghi con lo schermo completamente nero per risparmiare batteria.</p>
       <button class="btn primary" id="startCamBtn">Attiva fotocamera</button>
     </div>
   </div>
@@ -217,7 +214,7 @@
 <div id="blackout">
   <div id="bo-info">
     <div class="big" id="bo-timer">● 00:00:00</div>
-    <div id="bo-hint">Tieni premuto per sbloccare</div>
+    <div id="bo-hint">Tieni premuto 5 secondi per sbloccare</div>
   </div>
   <svg id="bo-hold" viewBox="0 0 120 120">
     <circle class="track" cx="60" cy="60" r="54"/>
@@ -255,16 +252,8 @@
     <p class="note">Per risparmiare batteria su riprese lunghe: <b>720p · 24–30 fps · qualità Media</b>. Il 4K a 60 fps scalda il telefono e consuma molto.</p>
 
     <div class="group">
-      <div class="row"><label>Schermo nero automatico<small>Si attiva da solo dopo l'avvio della registrazione</small></label>
-        <div class="seg" data-setting="autoBlack">
-          <button data-v="0">No</button><button data-v="5">5 s</button><button data-v="15">15 s</button>
-        </div>
-      </div>
       <div class="row"><label>Mostra timer sullo schermo nero<small>Molto tenue, si sposta per non segnare il display</small></label>
         <label class="switch"><input type="checkbox" data-setting="showTimer"><span></span></label>
-      </div>
-      <div class="row"><label>Spegni anteprima durante la registrazione<small>Risparmia GPU anche senza schermo nero</small></label>
-        <label class="switch"><input type="checkbox" data-setting="hidePreview"><span></span></label>
       </div>
     </div>
 
@@ -292,7 +281,7 @@
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
   // ---------------- Settings ----------------
-  const DEFAULTS = { res: '720', fps: '30', quality: 'mid', audio: true, autoBlack: '5', showTimer: true, hidePreview: true, facing: 'environment' };
+  const DEFAULTS = { res: '720', fps: '30', quality: 'mid', audio: true, showTimer: true, facing: 'environment' };
   const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('nightcam.settings') || '{}'));
   const saveSettings = () => localStorage.setItem('nightcam.settings', JSON.stringify(settings));
 
@@ -359,7 +348,22 @@
 
   // ---------------- Camera ----------------
   const video = $('#preview');
-  let stream = null;
+  let stream = null, camInfo = '';
+
+  function renderStatus() {
+    const cam = settings.facing === 'user' ? 'Fotocamera frontale' : 'Fotocamera posteriore';
+    $('#startCamBtn').style.display = stream ? 'none' : '';
+    if (!stream) {
+      $('#phTitle').textContent = 'NightCam';
+      $('#phText').textContent = 'Registra video lunghi con lo schermo completamente nero per risparmiare batteria.';
+    } else if (recorder) {
+      $('#phTitle').textContent = 'Registrazione in corso';
+      $('#phText').textContent = `${cam} · ${camInfo}. Tocca «Schermo nero» per tornare al nero, o il pulsante per fermare.`;
+    } else {
+      $('#phTitle').textContent = 'Pronta';
+      $('#phText').textContent = `${cam} · ${camInfo}. Nessuna anteprima: premi il pulsante rosso e lo schermo diventa subito nero. Per sbloccare tieni premuto 5 secondi.`;
+    }
+  }
 
   async function startCamera() {
     stopStream();
@@ -381,14 +385,13 @@
         : 'Impossibile avviare la fotocamera: ' + e.message, true, 6000);
       return false;
     }
-    video.srcObject = stream;
-    video.classList.toggle('mirror', settings.facing === 'user');
-    try { await video.play(); } catch {}
-    $('#placeholder').style.display = 'none';
+    video.srcObject = stream; // never played: no preview is rendered
     $('#recBtn').disabled = false;
     $('#flipBtn').disabled = false;
     const vs = stream.getVideoTracks()[0].getSettings();
-    $('#sizeInfo').textContent = `${Math.min(vs.width, vs.height) || h}p · ${Math.round(vs.frameRate || settings.fps)} fps`;
+    camInfo = `${Math.min(vs.width, vs.height) || h}p · ${Math.round(vs.frameRate || settings.fps)} fps`;
+    $('#sizeInfo').textContent = camInfo;
+    renderStatus();
     stream.getTracks().forEach(t => t.addEventListener('ended', onTrackEnded));
     return true;
   }
@@ -405,7 +408,7 @@
 
   // ---------------- Recording ----------------
   let recorder = null, rec = null, chunkIdx = 0, writeChain = Promise.resolve();
-  let startedAt = 0, tick = null, autoBlackT = null, interrupted = false, wakeLock = null;
+  let startedAt = 0, tick = null, interrupted = false, wakeLock = null;
 
   function pickMime() {
     const list = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
@@ -453,14 +456,13 @@
     document.body.classList.add('recording');
     $('#flipBtn').disabled = true;
     tick = setInterval(updateTimer, 1000); updateTimer();
+    renderStatus();
+    enterBlack(); // black, full screen, immediately (still inside the tap gesture)
     await acquireWakeLock();
-    if (settings.hidePreview) { video.pause(); video.style.visibility = 'hidden'; }
-    if (+settings.autoBlack) autoBlackT = setTimeout(enterBlack, +settings.autoBlack * 1000);
     navigator.storage?.persist?.();
   }
 
   function stopRecording() {
-    clearTimeout(autoBlackT);
     if (recorder && recorder.state !== 'inactive') {
       try { recorder.requestData(); } catch {}
       recorder.stop();
@@ -478,14 +480,13 @@
     document.body.classList.remove('recording');
     exitBlack(true);
     releaseWakeLock();
-    video.style.visibility = '';
     $('#flipBtn').disabled = false;
     $('#timer').textContent = '00:00:00';
     $('#sizeInfo').textContent = `${saved.res}p · ${saved.fps} fps`;
-    if (stream && stream.active) { try { await video.play(); } catch {} }
     if (interrupted) toast(`Ripresa interrotta da iOS (schermo bloccato o app chiusa). Salvati ${fmtTime(saved.duration)} di video.`, true, 9000);
     else toast(`Salvato: ${fmtTime(saved.duration)} · ${fmtSize(saved.size)}`);
-    if (!stream || !stream.active) { $('#placeholder').style.display = ''; $('#recBtn').disabled = true; }
+    if (!stream || !stream.active) { stream = null; $('#recBtn').disabled = true; }
+    renderStatus();
   }
 
   function updateTimer() {
@@ -531,12 +532,10 @@
     boInfo.style.left = x + '%'; boInfo.style.top = y + '%';
   }
   function enterBlack() {
-    clearTimeout(autoBlackT);
     if (!recorder) return;
     closeSheets();
     bo.classList.add('on');
     boInfo.style.display = settings.showTimer ? '' : 'none';
-    video.pause(); video.style.visibility = 'hidden';
     placeInfo(); driftT = setInterval(placeInfo, 30000);
     try { document.documentElement.requestFullscreen?.(); } catch {}
   }
@@ -544,12 +543,11 @@
     if (!bo.classList.contains('on')) return;
     bo.classList.remove('on');
     clearInterval(driftT);
-    if (force || !settings.hidePreview) { video.style.visibility = ''; video.play().catch(() => {}); }
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
   }
 
-  // Long press 1.5 s to unlock
-  const HOLD = 1500, prog = $('#bo-prog'), hold = $('#bo-hold');
+  // Long press 5 s to unlock
+  const HOLD = 5000, prog = $('#bo-prog'), hold = $('#bo-hold');
   let holdStart = 0, holdRaf = 0, holdT = 0;
   function holdFrame() {
     const p = Math.min(1, (performance.now() - holdStart) / HOLD);
